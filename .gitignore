@@ -1,0 +1,3 @@
+# Generated, cached, and dead-end files - not part of this deposit.
+figures/*.pdf
+__pycache__/
