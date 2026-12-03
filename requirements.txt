@@ -1,0 +1,5 @@
+# Versions of the local environment that produced the paper's numbers (CPython 3.13.4).
+# The scripts import no other third-party package.
+numpy==2.3.3
+matplotlib==3.10.7
+torch==2.11.0

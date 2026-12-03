@@ -1,0 +1,5 @@
+# Versions of the packed cluster environment that produced the global CP fit and the paired orbit bound
+# (the nodes' /usr/bin/python3, CPython 3.12.3). torch comes from the CPU wheel index.
+numpy==2.5.4
+matplotlib==3.11.2
+torch==2.15.0

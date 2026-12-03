@@ -1,236 +1,260 @@
-"""Self-contained numerical check of the depth-amplification prediction (derivation 07).
+"""Estimation dimension of a depth-D Fourier neural operator, CP against free-profile block-term.
 
-The single-layer theorem gives excess risk = sigma^2 * dim(M) / n, with dim(M) the estimation
-(model-manifold) dimension = rank of the parameter Jacobian at the target. Derivation 07 predicts
-that in a depth-D operator network the per-layer band savings ADD across depth, so
+The single-layer theorem gives excess risk sigma^2 * dim(M) / n, with dim(M) the rank of the
+parameter Jacobian at the target. The depth proposition predicts that in a depth-D network the
+per-layer dimensions add across layers, so the CP-minus-block-term gap grows linearly in D until a
+saturation depth where the CP directions exhaust the reachable dimension.
 
-    dim(M_D, CP) ~ D * (RL * Kmode),   dim(M_D, block-term) ~ D * (mu_band * Kmode),
+Network. Each layer is a spectral mixing W[k] (a C x C channel matrix at each of the Kmode retained
+frequencies), plus a fixed full-rank pointwise channel map, followed by tanh in the spatial domain.
+Two parametrizations of every layer's spectral weight:
 
-hence the estimation-dimension gap (= excess-risk gap up to sigma^2/n) grows LINEARLY in depth D,
-until a saturation depth D* ~ C^2 / (RL) where the CP directions overrun the reachable-operator
-dimension and the gap stops growing.
+  CP, rank RL:             W[k] = sum_t Wf[k,t] U[:,t] V[:,t]^H, each profile Wf[:,t] free over Kmode
+  block-term (R, L):       W[k] = sum_r P_r[k] A_r G_r B_r^H, each profile P_r free over Kmode
 
-This script builds a faithful depth-D Fourier neural operator toy: each layer is a spectral
-band-mixing W[k] (per-frequency C x C channel matrix) plus a full-rank pointwise-local channel map
-plus a pointwise nonlinearity (which, being spatial, spreads frequency content and so tests the
-general-position condition of derivation 07). The target spectral weight is band-structured, and is
-expanded EXACTLY into both a CP-rank-RL parametrization and a block-term (R,L) parametrization, so
-the two nets sit on the same operator with matched expressivity. We measure dim(M_D) = rank of the
-parameter Jacobian at the target for each format, as a function of depth D, and check the two
-predictions: linear-in-D growth of the gap in the non-saturated regime, and its saturation.
+The target weight is a block-term weight, the same at every layer. With band=True each block profile
+is supported on its own contiguous band (a band target, which lies in the free-profile class); with
+band=False the profiles are generic over all Kmode frequencies. The target is written exactly in both
+parametrizations (block r's rank-L matrix split into L rank-one CP terms sharing the profile P_r).
 
-No PDEBench, no cluster: this is the theorem's own model, so the estimation dimension is computed
-exactly (analytic Jacobian rank), which real data cannot do. Run: python3 depth_amplification.py
+The measured quantity is the Jacobian rank: the rank of the Jacobian of the network output on a
+fixed batch with respect to every layer's real and imaginary factor entries, computed by autograd in
+float64. Single-layer closed forms
+(complex; the real ranks measured are twice these):
+
+  CP at a block-term target  RL (2C + Kmode - 2) - RL (L - 1)
+  free-profile block-term    R (L (2C - L) + Kmode - 1)
+  gap                        R (L - 1)(Kmode - 1)
+
+Writes figures/fig_depth.pdf. Run: python3 depth_amplification.py
 """
+import os
+
 import numpy as np
 import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import os
 
-torch.set_default_dtype(torch.float64)   # float64 for a clean rank threshold
-GEN = torch.Generator().manual_seed(20260708)
-C_BT, C_CP = "#009E73", "#CC79A7"        # Okabe-Ito, matching the companion figures
-
-
-def randn(*shape):
-    return torch.randn(*shape, generator=GEN)
+torch.set_default_dtype(torch.float64)
+SEED = 20260708
+REL_TOL = 1e-7
+C_BT, C_CP = "#009E73", "#CC79A7"
 
 
-def make_target(C, L, R, Kmode):
-    """Band-structured target: R disjoint contiguous bands over the Kmode kept frequencies, each band
-    acting at channel rank L. Returns per-block channel factors (a, b in C^{C x L}, g in C^{L x L})
-    and the band supports. This target lies in both the CP-rank-RL and block-term(R,L) classes."""
+def randn(gen, *shape):
+    return torch.randn(*shape, generator=gen)
+
+
+def crandn(gen, *shape):
+    return torch.complex(randn(gen, *shape), randn(gen, *shape))
+
+
+def make_target(gen, C, L, R, Kmode, band):
+    """Block-term target: per block (a, b, g, profile over all Kmode). With band=True the profile is
+    zero outside the block's contiguous band."""
     edges = np.linspace(0, Kmode, R + 1).astype(int)
-    bands = [list(range(edges[r], edges[r + 1])) for r in range(R)]
     blocks = []
     for r in range(R):
-        a = torch.complex(randn(C, L), randn(C, L))
-        b = torch.complex(randn(C, L), randn(C, L))
-        g = torch.complex(randn(L, L), randn(L, L))
-        prof = torch.complex(randn(len(bands[r])), randn(len(bands[r])))  # profile c_r on its band
+        a, b, g = crandn(gen, C, L), crandn(gen, C, L), crandn(gen, L, L)
+        prof = crandn(gen, Kmode)
+        if band:
+            mask = torch.zeros(Kmode)
+            mask[edges[r]:edges[r + 1]] = 1.0
+            prof = prof * mask
         blocks.append((a, b, g, prof))
-    return blocks, bands
+    # Scale the profiles so that max_k ||W[k]||_2 = 1: pre-activations stay O(1), tanh' stays away
+    # from zero along the target trajectory, and the Jacobian rank is read at a clear singular-value gap.
+    W = bt_weight(torch.stack([b[0] for b in blocks]), torch.stack([b[1] for b in blocks]),
+                  torch.stack([b[2] for b in blocks]), torch.stack([b[3] for b in blocks]))
+    s = torch.linalg.matrix_norm(W, ord=2).max().item()
+    return [(a, b, g, prof / s) for (a, b, g, prof) in blocks]
 
 
-def target_weight(blocks, bands, C, Kmode):
-    """Assemble the target spectral weight W[k] in C^{Kmode x C x C} from the block-term target."""
-    W = torch.zeros(Kmode, C, C, dtype=torch.complex128)
-    for (a, b, g, prof), band in zip(blocks, bands):
-        E = a @ g @ b.conj().transpose(-1, -2)          # rank-L channel matrix, C x C
-        for j, k in enumerate(band):
-            W[k] = prof[j] * E
-    return W
-
-
-# ---- CP-rank-RL parametrization: W[k] = sum_t wfreq[k,t] * u_t vbar_t^T ----
-def cp_from_target(blocks, bands, C, L, R, Kmode):
-    """Expand the block-term target EXACTLY into CP-rank-RL factors (each block's rank-L matrix splits
-    into L rank-one channel terms sharing the block profile). Gives the CP net's target parameters."""
+def cp_from_target(blocks, C, L, R, Kmode):
+    """CP-rank-RL factors of the block-term target: a g b^H = sum_l (a g)[:, l] b[:, l]^H."""
     rk = R * L
     U = torch.zeros(C, rk, dtype=torch.complex128)
     V = torch.zeros(C, rk, dtype=torch.complex128)
     Wf = torch.zeros(Kmode, rk, dtype=torch.complex128)
     t = 0
-    for (a, b, g, prof), band in zip(blocks, bands):
-        # a g b^H = sum_{l,l'} g[l,l'] a[:,l] b[:,l']^H ; fold g into a rank-L SVD-style split
-        M = a @ g                                       # C x L, so E = M b^H = sum_l M[:,l] b[:,l]^H
+    for (a, b, g, prof) in blocks:
+        M = a @ g
         for l in range(L):
             U[:, t] = M[:, l]
             V[:, t] = b[:, l]
-            Wf[band, t] = prof                          # shared profile on this block's band
+            Wf[:, t] = prof
             t += 1
     return U, V, Wf
 
 
-def cp_weight(U, V, Wf, Kmode):
-    # W[k] = U @ diag(Wf[k,:]) @ V^H
+def cp_weight(U, V, Wf):
     return torch.einsum("ct,kt,dt->kcd", U, Wf, V.conj())
 
 
-def bt_weight(A, B, G, profs, bands, C, Kmode):
-    W = torch.zeros(Kmode, C, C, dtype=torch.complex128)
-    for r, band in enumerate(bands):
-        E = A[r] @ G[r] @ B[r].conj().transpose(-1, -2)
-        for j, k in enumerate(band):
-            W[k] = profs[r][j] * E
-    return W
+def bt_weight(A, B, G, P):
+    """A, B: (R, C, L); G: (R, L, L); P: (R, Kmode). W[k] = sum_r P[r, k] A_r G_r B_r^H."""
+    E = torch.einsum("rcl,rlm,rdm->rcd", A, G, B.conj())
+    return torch.einsum("rk,rcd->kcd", P, E)
 
 
 def fno_forward(W, x, Wlocal, Kmode):
-    """One faithful FNO layer stack. x: (B, C, N) real. W: list of D spectral weights (Kmode,C,C).
-    Wlocal: list of D full-rank real C x C local maps (fixed, shared across formats). Nonlinearity is
-    tanh in the spatial domain, which spreads frequencies. Returns the depth-D output (B, C, N)."""
+    """x: (B, C, N) real. W: list of D spectral weights (Kmode, C, C). Wlocal: D fixed full-rank real
+    C x C maps. Returns the depth-D output (B, C, N)."""
     for Wl, WlocL in zip(W, Wlocal):
-        Xh = torch.fft.rfft(x, dim=-1)                  # (B, C, Nf)
+        Xh = torch.fft.rfft(x, dim=-1)
         Yh = torch.zeros_like(Xh)
-        Yh[:, :, :Kmode] = torch.einsum("kcd,bdk->bck", Wl, Xh[:, :, :Kmode])  # per-freq channel mix
+        Yh[:, :, :Kmode] = torch.einsum("kcd,bdk->bck", Wl, Xh[:, :, :Kmode])
         y_spec = torch.fft.irfft(Yh, n=x.shape[-1], dim=-1)
-        y_loc = torch.einsum("cd,bdn->bcn", WlocL, x)   # full-rank local term (makes layer full rank)
+        y_loc = torch.einsum("cd,bdn->bcn", WlocL, x)
         x = torch.tanh(y_spec + y_loc)
     return x
 
 
-def jac_rank(flat_fn, theta0, tol=1e-7):
-    """Rank of the Jacobian of flat_fn at theta0 (analytic, via autograd), with a relative SV cut."""
-    J = torch.autograd.functional.jacobian(flat_fn, theta0, vectorize=True)
-    J = J.reshape(J.shape[0], -1)
-    sv = torch.linalg.svdvals(J.to(torch.float64))
-    smax = sv.max().item()
-    r = int((sv > tol * smax).sum().item())
-    return r, sv, smax
+def jacobian(flat_fn, theta0, chunk=512):
+    """Full Jacobian by reverse mode, output rows in chunks to bound memory."""
+    theta = theta0.detach().clone().requires_grad_(True)
+    y = flat_fn(theta)
+    rows = []
+    for i in range(0, y.numel(), chunk):
+        m = min(chunk, y.numel() - i)
+        basis = torch.zeros(m, y.numel())
+        basis[torch.arange(m), i + torch.arange(m)] = 1.0
+        rows.append(torch.autograd.grad(y, theta, basis, retain_graph=True, is_grads_batched=True)[0])
+    return torch.cat(rows)
 
 
-def measure(D, C, L, R, Kmode, N, B, mode, blocks, bands, Wlocal, x):
-    """Estimation dimension dim(M_D) = rank of the parameter Jacobian at the target, for the given
-    format ('cp' or 'bt') at depth D. All D layers share the same target (a deep band-structured
-    operator), parametrized in the chosen format; we perturb every layer's factors."""
+def jac_rank(flat_fn, theta0):
+    J = jacobian(flat_fn, theta0)
+    sv = torch.linalg.svdvals(J.reshape(J.shape[0], -1))
+    rel = sv / sv[0]
+    r = int((rel > REL_TOL).sum())
+    gap = (rel[r - 1].item(), rel[r].item() if r < len(rel) else 0.0)
+    return r, gap
+
+
+def pack(mats):
+    return torch.cat([torch.cat([m.real.reshape(-1), m.imag.reshape(-1)]) for m in mats])
+
+
+def unpack(theta, shapes, i):
+    out = []
+    for s in shapes:
+        n = int(np.prod(s))
+        out.append(torch.complex(theta[i:i + n], theta[i + n:i + 2 * n]).reshape(s))
+        i += 2 * n
+    return out, i
+
+
+def measure(D, C, L, R, Kmode, mode, blocks, Wlocal, x):
+    """Real Jacobian rank of the depth-D network output at the target, every layer's factors free."""
     if mode == "cp":
-        U0, V0, Wf0 = cp_from_target(blocks, bands, C, L, R, Kmode)
-        packs = []
-        for _ in range(D):
-            packs += [U0.real, U0.imag, V0.real, V0.imag, Wf0.real, Wf0.imag]
-        theta0 = torch.cat([p.reshape(-1) for p in packs]).clone().requires_grad_(True)
-        szs = [U0.numel(), U0.numel(), V0.numel(), V0.numel(), Wf0.numel(), Wf0.numel()]
-
-        def unpack(theta):
-            Ws, i = [], 0
-            for _ in range(D):
-                parts = []
-                for s in szs:
-                    parts.append(theta[i:i + s]); i += s
-                Ur, Ui, Vr, Vi, Wr, Wi = parts
-                U = torch.complex(Ur, Ui).reshape(C, R * L)
-                V = torch.complex(Vr, Vi).reshape(C, R * L)
-                Wf = torch.complex(Wr, Wi).reshape(Kmode, R * L)
-                Ws.append(cp_weight(U, V, Wf, Kmode))
-            return Ws
+        layer = list(cp_from_target(blocks, C, L, R, Kmode))
+        build = lambda f: cp_weight(*f)
     else:
-        A0 = [b[0] for b in blocks]; B0 = [b[1] for b in blocks]
-        G0 = [b[2] for b in blocks]; P0 = [b[3] for b in blocks]
-        flat, szs = [], []
-        for _ in range(D):
-            for r in range(R):
-                for M in (A0[r], B0[r], G0[r], P0[r]):
-                    flat += [M.real.reshape(-1), M.imag.reshape(-1)]
-                    szs += [M.numel(), M.numel()]
-        theta0 = torch.cat(flat).clone().requires_grad_(True)
-        shapes = [(A0[r].shape, B0[r].shape, G0[r].shape, P0[r].shape) for r in range(R)]
-
-        def unpack(theta):
-            Ws, i = [], 0
-            for _ in range(D):
-                A, Bb, G, P = [], [], [], []
-                for r in range(R):
-                    sa, sb, sg, sp = shapes[r]
-                    def take(shape):
-                        nonlocal i
-                        n = int(np.prod(shape))
-                        re = theta[i:i + n]; i += n
-                        im = theta[i:i + n]; i += n
-                        return torch.complex(re, im).reshape(shape)
-                    A.append(take(sa)); Bb.append(take(sb)); G.append(take(sg)); P.append(take(sp))
-                Ws.append(bt_weight(A, Bb, G, P, bands, C, Kmode))
-            return Ws
+        layer = [torch.stack([b[0] for b in blocks]), torch.stack([b[1] for b in blocks]),
+                 torch.stack([b[2] for b in blocks]), torch.stack([b[3] for b in blocks])]
+        build = lambda f: bt_weight(*f)
+    shapes = [m.shape for m in layer]
+    theta0 = torch.cat([pack(layer) for _ in range(D)]).clone()
 
     def flat_fn(theta):
-        Ws = unpack(theta)
+        Ws, i = [], 0
+        for _ in range(D):
+            f, i = unpack(theta, shapes, i)
+            Ws.append(build(f))
         return fno_forward(Ws, x, Wlocal, Kmode).reshape(-1)
 
-    r, sv, smax = jac_rank(flat_fn, theta0)
-    return r, theta0.numel()
+    r, gap = jac_rank(flat_fn, theta0)
+    return r, theta0.numel(), gap
 
 
-def run():
-    C, L, R, Kmode, N, B = 4, 2, 2, 16, 48, 24
-    mu_band = 1                                   # disjoint bands
-    RL = R * L
-    blocks, bands = make_target(C, L, R, Kmode)
-    Wlocal_all = [torch.linalg.qr(randn(C, C))[0] for _ in range(12)]   # fixed full-rank local maps
-    x = randn(B, C, N)
-
-    Ds = [1, 2, 3, 4, 5, 6, 7, 8]
-    dim_cp, dim_bt, np_cp, np_bt = [], [], [], []
+def series(Ds, C, L, R, Kmode, blocks, Wlocal_all, x, label):
+    dim_cp, dim_bt = [], []
+    print(f"\n{label}")
     for D in Ds:
         Wl = Wlocal_all[:D]
-        rc, pc = measure(D, C, L, R, Kmode, N, B, "cp", blocks, bands, Wl, x)
-        rb, pb = measure(D, C, L, R, Kmode, N, B, "bt", blocks, bands, Wl, x)
-        dim_cp.append(rc); dim_bt.append(rb); np_cp.append(pc); np_bt.append(pb)
-        print(f"D={D}: dim(M) CP={rc:4d} (params {pc}) | BT={rb:4d} (params {pb}) | "
-              f"gap={rc-rb:4d} | per-D gap so far {(rc-rb)/D:.1f} "
-              f"(freq theory 2*(RL-mu)*Kmode real dof = {2*(RL-mu_band)*Kmode})")
+        assert len(Wl) == D, (D, len(Wl))
+        rc, pc, gc = measure(D, C, L, R, Kmode, "cp", blocks, Wl, x)
+        rb, pb, gb = measure(D, C, L, R, Kmode, "bt", blocks, Wl, x)
+        dim_cp.append(rc); dim_bt.append(rb)
+        print(f"  D={D}: real rank CP={rc:4d} (params {pc:4d}, SV cut {gc[0]:.1e}|{gc[1]:.1e}) | "
+              f"BT={rb:4d} (params {pb:4d}, SV cut {gb[0]:.1e}|{gb[1]:.1e}) | gap={rc-rb:4d} | gap/D={(rc-rb)/D:.1f}")
+    return np.array(dim_cp), np.array(dim_bt)
 
-    # per-layer single-D increment (the slope), measured, and the theory frequency slope
-    gap = np.array(dim_cp) - np.array(dim_bt)
-    # linear fit of gap vs D over the small-D (non-saturated) portion
+
+def saturation_depth(Ds, dims):
+    """First depth at which the Jacobian rank falls below D times the single-layer value."""
+    for D, d in zip(Ds, dims):
+        if d < D * dims[0]:
+            return D
+    return None
+
+
+def main():
+    C, L, R, Kmode, N, B = 4, 2, 2, 16, 48, 24
+    RL = R * L
+    gen = torch.Generator().manual_seed(SEED)
+    Ds = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16]
+    Wlocal_all = [torch.linalg.qr(randn(gen, C, C))[0] for _ in range(max(Ds))]
+    x = randn(gen, B, C, N)
+    blocks_band = make_target(gen, C, L, R, Kmode, band=True)
+    blocks_free = make_target(gen, C, L, R, Kmode, band=False)
+
+    cp_t = RL * (2 * C + Kmode - 2) - RL * (L - 1)
+    cp_g = RL * (2 * C + Kmode - 2)
+    bt_f = R * (L * (2 * C - L) + Kmode - 1)
+    print(f"C={C} L={L} R={R} (RL={RL}) Kmode={Kmode}, batch {B} x {C} channels x {N} grid points "
+          f"(output dimension {B*C*N}).")
+    print(f"Single-layer closed forms, real (2x complex): CP at a block-term target {2*cp_t}, "
+          f"CP generic {2*cp_g}, free-profile block-term {2*bt_f}, gap 2R(L-1)(Kmode-1) = {2*R*(L-1)*(Kmode-1)}.")
+
+    dcp, dbt = series(Ds, C, L, R, Kmode, blocks_band, Wlocal_all, x,
+                      "Band-supported target (profiles zero outside their bands), free-profile parametrizations:")
+    gap = dcp - dbt
     k = 4
     slope = np.polyfit(Ds[:k], gap[:k], 1)[0]
-    print(f"\nmeasured gap slope (D=1..{Ds[k-1]}) = {slope:.1f} real dof per layer; "
-          f"frequency theory 2*(RL-mu_band)*Kmode = {2*(RL-mu_band)*Kmode} "
-          f"(params are real re/im, so complex dof x2)")
-    print(f"CP estimation-dim reachable ceiling ~ Kmode*C^2 = {Kmode*C*C} (real 2x); "
-          f"saturation expected once D*RL ~ C^2 = {C*C}, i.e. D ~ {C*C/RL:.1f}")
+    print(f"  per-layer gap: single layer {gap[0]}, fitted slope over D=1..{Ds[k-1]} {slope:.1f} "
+          f"(closed form {2*R*(L-1)*(Kmode-1)})")
+    print(f"  saturation (first D with Jacobian rank < D x single-layer; None = not within D<={Ds[-1]}): "
+          f"CP D={saturation_depth(Ds, dcp)}, block-term D={saturation_depth(Ds, dbt)}; "
+          f"C^2/(RL) = {C*C/RL:g}")
+    print(f"  largest CP rank measured {dcp.max()} real at D={Ds[int(np.argmax(dcp))]}; Kmode*C^2 = {2*Kmode*C*C} real; "
+          f"the fixed batch caps any rank at the output dimension {B*C*N}")
 
-    out = os.path.join(os.path.dirname(__file__), "figures"); os.makedirs(out, exist_ok=True)
+    Ds_f = Ds
+    dcp_f, dbt_f = series(Ds_f, C, L, R, Kmode, blocks_free, Wlocal_all, x,
+                          "Free-profile target (profiles generic over all Kmode):")
+    gap_f = dcp_f - dbt_f
+    print(f"  per-layer gap: single layer {gap_f[0]}, fitted slope over D=1..{Ds_f[k-1]} "
+          f"{np.polyfit(Ds_f[:k], gap_f[:k], 1)[0]:.1f}; saturation CP D={saturation_depth(Ds_f, dcp_f)}, "
+          f"block-term D={saturation_depth(Ds_f, dbt_f)}")
+    print(f"  ranks equal to D x single layer at every depth measured (D={Ds_f[0]}..{Ds_f[-1]}): "
+          f"CP {bool(np.all(dcp_f == np.array(Ds_f) * dcp_f[0]))}, block-term {bool(np.all(dbt_f == np.array(Ds_f) * dbt_f[0]))}")
+
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figures")
     os.makedirs(out, exist_ok=True)
     fig, (axA, axB) = plt.subplots(1, 2, figsize=(7.2, 3.0))
-    axA.plot(Ds, dim_cp, "o-", color=C_CP, label="CP-rank-$RL$")
-    axA.plot(Ds, dim_bt, "s-", color=C_BT, label="block-term $(R,L)$")
-    axA.set_xlabel("depth $D$"); axA.set_ylabel(r"estimation dim $\dim(\mathcal{M}_D)$")
-    axA.set_title("estimation dimension grows with depth", fontsize=8)
+    axA.plot(Ds, dcp, "o-", color=C_CP, label="CP-rank-$RL$")
+    axA.plot(Ds, dbt, "s-", color=C_BT, label="block-term $(R,L)$, free profile")
+    axA.plot(Ds, [D * 2 * cp_t for D in Ds], "--", color=C_CP, lw=0.8)
+    axA.plot(Ds, [D * 2 * bt_f for D in Ds], "--", color=C_BT, lw=0.8)
+    axA.set_xlabel("depth $D$")
+    axA.set_ylabel("Jacobian rank (real)")
+    axA.set_title("band target; dashed: $D\\times$ single layer", fontsize=8)
     axA.legend(frameon=False, fontsize=7)
     axB.plot(Ds, gap, "d-", color="#0072B2", label="measured gap")
-    axB.plot(Ds[:k], slope * np.array(Ds[:k]), "--", color="0.5", lw=1,
-             label=f"linear fit (slope {slope:.0f}/layer)")
-    axB.axhline((RL - mu_band) * Kmode * 0, color="0.8", lw=0.5)
-    axB.set_xlabel("depth $D$"); axB.set_ylabel(r"$\dim_{CP}-\dim_{BT}$ (excess-risk gap $\times n/\sigma^2$)")
-    axB.set_title("gap is linear in $D$, then saturates", fontsize=8)
+    axB.plot(Ds, [D * 2 * R * (L - 1) * (Kmode - 1) for D in Ds], "--", color="0.5", lw=1,
+             label=f"$D\\times 2R(L-1)(K-1)={2*R*(L-1)*(Kmode-1)}D$")
+    axB.set_xlabel("depth $D$")
+    axB.set_ylabel("rank gap CP - BT (real)")
+    axB.set_title("CP minus block-term", fontsize=8)
     axB.legend(frameon=False, fontsize=7)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "fig_depth.pdf"), bbox_inches="tight")
-    print("saved", os.path.join(out, "fig_depth.pdf"))
+    path = os.path.join(out, "fig_depth.pdf")
+    fig.savefig(path, bbox_inches="tight")
+    print("saved", path)
 
 
 if __name__ == "__main__":
-    run()
+    main()
