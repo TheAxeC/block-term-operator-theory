@@ -15,11 +15,35 @@ Conventions shared by the scripts. The spectral weight is $W \in \mathbb{C}^{K \
 - `notes_library_formats.md`: how the `neuraloperator` library and its `tltorch` backend parametrize CP, Tucker and TT spectral weights in 2D and 3D, with the source lines quoted (one factor per Fourier axis).
 - `per_axis_ordering.py`: the per-axis formats of a layer with $d = 2$ or 3 Fourier axes, the weight a tensor $C \times C \times m_1 \times \dots \times m_d$ as the libraries store it: per-axis CP of rank $RL$, per-axis Tucker and TT (cores in the order $C_{\mathrm{in}}, C_{\mathrm{out}}, m_1, \dots, m_d$) at the target's own multilinear and TT ranks, block-term with per-axis profiles and with a joint profile, and the flattened formats of `four_format_ordering.py` at $K = m_1 \cdots m_d$. At a per-axis block-term target (separable profiles) and a joint-profile target it computes each format's Jacobian rank by autograd, at the target and at a generic point, against the closed forms of `notes_per_axis_ranks.md`, over 14 settings (9 with $d = 2$, 5 with $d = 3$; 10 with $RL \le C$); it prints the ordering of the per-axis formats at the target with the gaps, which formats can represent the joint-profile target, and, at $(m_1, m_2, C, R, L) = (4, 3, 6, 2, 2)$, the local-fit excess risk of the per-axis block-term, Tucker and TT formats (CP gets Jacobian ranks only). Prints only.
 - `notes_per_axis_ranks.md`: the derivations of the per-axis closed forms, with their conditions.
-- `requirements.txt`: the package versions of the local environment that produced the numbers; `slurm/requirements-cluster.txt` those of the cluster environment.
-- `slurm/`: `global_cp.slurm` (the job array of the global CP part), `build_env.sh` (builds the packed environment on the login node) and `env_guard.sh` (stops a job whose node interpreter does not match the packed environment).
+- `requirements.txt`: the package versions of the local environment that produced the numbers; `slurm/requirements-cluster.txt` those of the cluster environment, and `slurm/requirements-lock.txt` its exact package set, which `slurm/build_env.sh` installs.
+- `run_all.sh`: the one reproduction command on a SLURM cluster (below).
+- `slurm/`: `global_cp.slurm` (the job array of the global CP part), `scripts.slurm` (runs the seven scripts after the global part), `cluster.sh` (the cluster settings `run_all.sh` reads), `build_env.sh` (builds the packed environment on the login node), `python.sh` (fetches the CPython the environment carries), `requirements-lock.txt` (the exact packages of the environment), `env_stage.sh` (extracts the environment on each node and sets the Python the jobs run) and `env_guard.sh` (stops a job whose Python does not match the packed environment).
 - `results/four_format_global/`: the task files `task_<i>.json` and `paired_<i>.json` and the merged `merged.json` and `paired.json` the SLURM arrays write.
 
 ## Reproduce
+
+On the login node of a SLURM cluster, once the packed environment is built (`bash code/slurm/build_env.sh`), from the project folder:
+
+```
+bash code/run_all.sh
+```
+
+It submits the global CP fit and the paired orbit bound with their merges, then `slurm/scripts.slurm`, which runs the seven scripts below on a CPU node and writes their output to `logs/btot-scripts-<script>_<jobid>.log` and the four figures to `figures/`. About 4 CPU hours in all.
+
+### Running on another cluster
+
+`run_all.sh` reads its cluster settings from environment variables, each with the University of Twente value as its default (`slurm/cluster.sh`), and stops before submitting anything when one of them does not exist on the cluster it runs on:
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `CPU_PARTITION` | `main-cpu` | partition of every job; empty: the `--partition` line of each job script |
+| `SLURM_QOS` | empty | quality of service; empty uses the cluster default |
+| `SCRATCH_ROOT` | `/local` | node-local disk the jobs stage the environment and work on |
+| `ENV_PYTHON` | empty | the Python that builds the packed environment and runs it on the nodes; empty: the CPython 3.12.3 the environment carries (`btot_env/python/bin/python3`) |
+
+For example: `CPU_PARTITION=cpu SCRATCH_ROOT=/scratch bash code/run_all.sh`. Leave `ENV_PYTHON` empty: `slurm/build_env.sh` puts CPython 3.12.3 (`slurm/python.sh`) into the environment and installs the pinned packages of `slurm/requirements-lock.txt`, and both jobs run that Python (`slurm/env_stage.sh`), so no Python of the cluster is used. Set `ENV_PYTHON` only to build and run on another Python 3.12; `slurm/env_guard.sh` stops a job whose Python is not 3.12. Both jobs run `module purge` when `/etc/profile.d/modules.sh` exists (`slurm/global_cp.slurm` and `slurm/scripts.slurm`), so no module of the cluster is loaded; they load none. The GPU variables of `slurm/cluster.sh` are unused here, since every job runs on CPU.
+
+Without SLURM, the scripts run one by one:
 
 ```
 pip install -r requirements.txt
@@ -32,7 +56,7 @@ python3 finite_k_ratio.py
 python3 structure_diagnostic.py
 ```
 
-The local numbers were produced with CPython 3.13.4 and the versions pinned in `requirements.txt` (numpy 2.3.3, matplotlib 3.10.7, torch 2.11.0); no script imports any other third-party package. The Jacobian ranks of `four_format_ordering.py` and `per_axis_ordering.py` are read as the number of singular values above $10^{-9}$ times the largest one, and those of `depth_amplification.py` above $10^{-7}$ times the largest one, in each case a threshold on a float64 SVD; each script prints the relative singular values on both sides of its cut. The cluster numbers (the global CP fit and the paired orbit bound) were produced with the packed environment of `slurm/build_env.sh`, which installs the versions pinned in `slurm/requirements-cluster.txt` (numpy 2.5.4, matplotlib 3.11.2, torch 2.15.0 CPU build) against the login node's `/usr/bin/python3`, CPython 3.12.3; `slurm/env_guard.sh` stops a job on a node whose interpreter is another minor version (some nodes run 3.10). The local CP fit computed in both environments gives the same $n \cdot \mathrm{risk}/\sigma^2$ to two decimals at every $n$ (the script prints this check).
+The local numbers were produced with CPython 3.13.4 and the versions pinned in `requirements.txt` (numpy 2.3.3, matplotlib 3.10.7, torch 2.11.0); no script imports any other third-party package. The Jacobian ranks of `four_format_ordering.py` and `per_axis_ordering.py` are read as the number of singular values above $10^{-9}$ times the largest one, and those of `depth_amplification.py` above $10^{-7}$ times the largest one, in each case a threshold on a float64 SVD; each script prints the relative singular values on both sides of its cut. The cluster numbers (the global CP fit and the paired orbit bound) were produced with a packed environment of CPython 3.12.3 and the versions pinned in `slurm/requirements-cluster.txt` (numpy 2.5.4, matplotlib 3.11.2, torch 2.15.0 CPU build); `slurm/build_env.sh` builds it with the CPython 3.12.3 the environment carries (`slurm/python.sh`) and the exact packages of `slurm/requirements-lock.txt`, and `slurm/env_guard.sh` stops a job whose Python is another minor version. The local CP fit computed in both environments gives the same $n \cdot \mathrm{risk}/\sigma^2$ to two decimals at every $n$ (the script prints this check).
 
 `per_axis_ordering.py` takes 63 s and 70 s in two runs on the laptop below (measured with the shell's `time`), 47 s and 54 s of it the risk check.
 
@@ -40,7 +64,7 @@ Run times on a laptop CPU (Apple silicon, measured with `/usr/bin/time`): `synth
 
 The SLURM part costs, timed on the same laptop with one thread, about 19 s, 29 s and 47 s per seed at $n = 200$, 800 and 3200 (26 Levenberg-Marquardt starts each) and 0.6 s per bound draw: about 3.9 CPU hours for the 450 fits and 400 draws, about 8 min for each of the 30 tasks (the 1 h limit leaves room for slower cluster cores).
 
-The global CP fit and the orbit bound of `four_format_ordering.py` run on the cluster. On the login node, once: `bash ~/projects/bt-operator-theory/code/slurm/build_env.sh`. Then, from `~/projects/bt-operator-theory` after the code is synced there:
+The global CP fit and the orbit bound of `four_format_ordering.py` run on the cluster. On the login node, once, from the project folder: `bash code/slurm/build_env.sh`. Then, from the project folder on the cluster:
 
 ```
 mkdir -p logs

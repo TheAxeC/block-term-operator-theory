@@ -1,12 +1,12 @@
-# Interpreter guard. Source after setting PYTHONPATH to the packed env's site-packages.
-# The jobs run the node's /usr/bin/python3 against a venv built for one CPython minor version; nodes
-# differ (Ubuntu 22.04 with python3.10, Ubuntu 24.04 with python3.12), and a mismatch makes every
-# compiled extension fail to load. The guard stops the job at once with the reason.
-ENV_PY=$(basename "$(dirname "${PYTHONPATH%%:*}")")   # .../lib/python3.10/site-packages -> python3.10
-SYS_PY="python$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+# Interpreter guard, sourced by env_stage.sh after it set PY and PYTHONPATH to the packed env's site-packages.
+# The env's site-packages folder is named after the CPython minor version the env was built with, and a Python of
+# another minor version cannot load its compiled extensions. The Python the env carries always matches; an
+# ENV_PYTHON set by hand may not. The guard stops the job at once with the reason.
+ENV_PY=$(basename "$(dirname "${PYTHONPATH%%:*}")")   # .../lib/python3.12/site-packages -> python3.12
+SYS_PY="python$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 if [ "$ENV_PY" != "$SYS_PY" ]; then
-  echo "[env_guard] ABORT on $(hostname): system interpreter is $SYS_PY but the packed env is built for $ENV_PY." >&2
-  echo "  fix: resubmit excluding this node (#SBATCH --exclude=$(hostname)), or repack the env against $SYS_PY." >&2
+  echo "[env_guard] ABORT on $(hostname): $PY is $SYS_PY but the packed env is built for $ENV_PY." >&2
+  echo "  fix: leave ENV_PYTHON empty, so the job runs the Python the env carries, or set it to a $ENV_PY." >&2
   exit 1
 fi
-echo "[env_guard] $(hostname): $SYS_PY matches the packed env ($ENV_PY)"
+echo "[env_guard] $(hostname): $PY ($SYS_PY) matches the packed env ($ENV_PY)"
